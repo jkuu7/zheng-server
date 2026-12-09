@@ -12,8 +12,10 @@ Input JSON for POST /write:
   {
     "topic": "为什么小店不肯用线上预约",   # required
     "type": "zhihu",        # zhihu | gongzhonghao | blog | forum | story |
-                            # novel | kepu | tutorial | review | speech | other
-    "length": "medium",     # short ~500字 | medium ~1500字 | long ~3000字
+                            # novel | kepu | tutorial | review | speech |
+                            # report | summary | other
+    "length": "medium",     # short ~500字 | medium ~1500字 | long ~3000字 |
+                            # unlimited 不限字数，按材料和题目需要写够
     "materials": ["...", "..."],  # concrete facts / experiences / numbers /
                             # quotes the piece must stand on (list or string)
     "style": "平实，带一点自嘲"      # optional tone hint
@@ -28,13 +30,13 @@ FULL SKILL.md plus exactly ONE reference file, never all files at once:
   zhihu / gongzhonghao / blog / forum / other -> references/forum-prose.md
   story / novel                              -> references/fiction.md
   kepu                                       -> references/reality.md
-  tutorial / review / speech                 -> references/formats.md
+  tutorial / review / speech / report / summary -> references/formats.md
   rewrite                                    -> references/revision.md
 SKILL.md is ~10KB and one reference is ~5-13KB, so one call carries
 roughly 15-23KB of Chinese prompt text.
 
 Material gate (SKILL.md: 非虚构长文先数材料): for non-fiction types,
-a medium/long piece needs >= 5 concrete materials. Fewer than 5 and
+a medium/long/unlimited piece needs >= 5 concrete materials. Fewer than 5 and
 the request is downgraded to a ~600字 short answer instead of padding
 with invented examples or repeated explanations. Fiction is exempt:
 it may invent characters, scenes and details.
@@ -88,6 +90,8 @@ TYPE_REF = {
     "tutorial": "formats.md",
     "review": "formats.md",
     "speech": "formats.md",
+    "report": "formats.md",
+    "summary": "formats.md",
 }
 
 # Fiction may invent; everything else is non-fiction and bound by the
@@ -98,6 +102,7 @@ LENGTH_TARGETS = {
     "short": 500,
     "medium": 1500,
     "long": 3000,
+    "unlimited": None,  # 不限字数：不设目标字数，按材料和题目需要写够
 }
 
 TYPE_LABELS = {
@@ -111,6 +116,8 @@ TYPE_LABELS = {
     "tutorial": "教程",
     "review": "评测",
     "speech": "口播/演讲稿",
+    "report": "报告",
+    "summary": "总结",
     "other": "通用长帖",
 }
 
@@ -153,21 +160,31 @@ def build_write_prompt(payload):
         raise ValueError("type 必须是 %s 之一" % "、".join(sorted(TYPE_REF)))
     length = (payload.get("length") or "medium").strip()
     if length not in LENGTH_TARGETS:
-        raise ValueError("length 必须是 short、medium 或 long")
+        raise ValueError("length 必须是 short、medium、long 或 unlimited")
     materials = _split_materials(payload.get("materials"))
     style = (payload.get("style") or "").strip()
-    target = LENGTH_TARGETS[length]
+    target = LENGTH_TARGETS[length]  # None = unlimited, no target
     is_fiction = wtype in FICTION_TYPES
 
     # Material gate: non-fiction long pieces need >= 5 concrete materials.
+    # Unlimited counts as long here: with too few materials it is capped
+    # to ~600 chars rather than inventing facts to fill space.
     material_note = ""
-    if not is_fiction and target >= 1200 and len(materials) < 5:
+    if not is_fiction and (target is None or target >= 1200) and len(materials) < 5:
         target = 600
         material_note = (
             "材料只有 %d 件，不足 5 件，按规则不写长稿，"
             "改交一篇约 600 字的短答，不要用假例子和重复解释凑字数。"
             % len(materials)
         )
+    if target is None:
+        target_line = "- 目标字数：不限，按材料和题目需要写够，写完为止，不凑字数也不刻意收尾\n"
+    else:
+        target_line = "- 目标字数：约 %d 字（上下浮动不超过 20%%）\n" % target
+    type_note = {
+        "report": "报告写法：结构清晰，用小标题分节，先结论后展开，数字和事实只用材料里的，末尾给结论或建议，不写抒情和口语闲聊。",
+        "summary": "总结写法：先提炼要点再展开，讲清做了什么、结果如何、接下来怎么办，只总结材料里的内容，不加新事实、不展开成故事。",
+    }.get(wtype, "")
 
     ref_name = TYPE_REF[wtype]
     ref_text = _read_text(os.path.join("references", ref_name))
@@ -191,8 +208,9 @@ def build_write_prompt(payload):
         "你是一位活人感写作的中文作者，按下面附上的写作规则写稿。\n\n"
         "## 写作任务\n"
         "- 文体：%s\n"
+        "%s"
         "- 题目：%s\n"
-        "- 目标字数：约 %d 字（上下浮动不超过 20%%）\n"
+        "%s"
         "%s"
         "- 语气提示：%s\n\n"
         "## 用户提供的材料（文章只能靠这些材料站住）\n%s\n\n"
@@ -202,8 +220,9 @@ def build_write_prompt(payload):
         "只交作品本身。不要展示提纲、规则检查和创作过程，不要解释你是怎么写的。"
         % (
             TYPE_LABELS[wtype],
+            ("- " + type_note + "\n") if type_note else "",
             topic,
-            target,
+            target_line,
             ("- " + material_note + "\n") if material_note else "",
             style or "无特别要求，按默认散文写法",
             materials_text,
@@ -281,7 +300,8 @@ def write_new(payload, model_client):
                     note="未配置 LLM 模型，只返回写作计划；配好 MODEL 和 "
                          "GOOGLE_API_KEY 后重启可获得成稿。")
     text = _generate_with_retry(
-        model_client, prompt, min_chars=min(200, info["target_chars"] // 3))
+        model_client, prompt,
+        min_chars=min(200, (info["target_chars"] or 1500) // 3))
     result = dict(info)
     result["model"] = getattr(model_client, "model_name", None)
     result["text"] = text
@@ -400,10 +420,11 @@ textarea{min-height:6em}
 <option value="story">故事（虚构）</option><option value="novel">小说（虚构）</option>
 <option value="kepu">科普</option><option value="tutorial">教程</option>
 <option value="review">评测</option><option value="speech">口播/演讲稿</option>
+<option value="report">报告</option><option value="summary">总结</option>
 <option value="other">通用长帖</option></select></label>
 <label>篇幅 <select name="length">
 <option value="short">短 ~500字</option><option value="medium" selected>中 ~1500字</option>
-<option value="long">长 ~3000字</option></select></label>
+<option value="long">长 ~3000字</option><option value="unlimited">不限</option></select></label>
 <label>具体材料（每行一件：经历、数字、原话、事实；非虚构长文至少 5 件）<textarea name="materials" placeholder="每行写一件材料，如：帮亲戚弄过一次线上预约，熟客晚到半小时是常事"></textarea></label>
 <label>语气提示（可选）<input name="style" placeholder="如：平实，带一点自嘲"></label>
 <label>已有草稿（改稿用，留空则只写新稿）<textarea name="draft" placeholder="粘贴需要去 AI 味 / 改稿的初稿"></textarea></label>
