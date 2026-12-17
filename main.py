@@ -47,6 +47,11 @@ To enable LLM interpretation, set in the server-root .env:
 and restart. The .env file is loaded here (with a manual fallback
 when python-dotenv is absent) before MODEL is read.
 
+Optional free backup (added 2026-12-17): set GROQ_API_KEY (and
+optionally GROQ_MODEL, default openai/gpt-oss-120b) and any primary
+failure (429/5xx/timeout/auth/empty) retries once on Groq's free
+tier. Without GROQ_API_KEY nothing changes. See fallback_client.py.
+
 History: mingli-bench deployed 2026-11-29, live at
 http://se5.nodaroo.fun:26031, /health model gemini-3.5-flash-lite,
 POST /agent verified working. bazi-skill added 2026-11-30.
@@ -95,6 +100,7 @@ sys.path.insert(0, os.path.join(_HERE, "mingli-bench"))
 sys.path.insert(0, _HERE)
 
 import bazi_api  # noqa: E402
+import fallback_client  # noqa: E402
 import masters_api  # noqa: E402
 import masters_tts  # noqa: E402
 import stock_api  # noqa: E402
@@ -146,7 +152,7 @@ class CombinedHandler(MingLiApiHandler):
                     self._send_json(200, profile)
                 return
         if path == "/health":
-            self._send_json(200, {
+            health = {
                 "status": "ok",
                 "service": "mingli-bench + bazi-skill + human-writing + masters + stock",
                 "endpoints": ["/", "/health", "/chart", "/agent",
@@ -158,7 +164,11 @@ class CombinedHandler(MingLiApiHandler):
                               "/stock", "/stock/list",
                               "/stock/analyze", "/stock/market-review"],
                 "model": self._model_name(),
-            })
+            }
+            groq = getattr(self._model_client(), "groq", None)
+            if groq is not None:
+                health["fallback_model"] = "groq/" + groq.model_name
+            self._send_json(200, health)
             return
         super().do_GET()
 
@@ -325,6 +335,9 @@ if __name__ == "__main__":
         # GOOGLE_API_KEY is set and the service restarts.
         print(f"WARNING: model client unavailable ({error}); running in no-LLM mode.", flush=True)
         model_client = None
+    # Optional Groq free-tier backup: only active when GROQ_API_KEY is
+    # set; primary success path is untouched (see fallback_client.py).
+    model_client = fallback_client.maybe_wrap_with_groq_fallback(model_client)
     server = ThreadingHTTPServer(("0.0.0.0", port), CombinedHandler)
     server.api_config = ApiConfig(model_name=model)
     server.model_client = model_client

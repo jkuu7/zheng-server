@@ -9,3 +9,9 @@ services:
         value: gemini-3.5-flash-lite
       - key: GOOGLE_API_KEY
         sync: false
+      # Optional Groq free-tier backup (fallback_client.py). Set the
+      # key in the Render dashboard; without it the backup is off.
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-120b
